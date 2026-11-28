@@ -1,292 +1,242 @@
-package com.example.chesslivescanner
-
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.graphics.Canvas
+import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
-import android.util.DisplayMetrics
+import android.os.Looper
 import android.view.Gravity
-import android.view.View
 import android.view.WindowManager
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import org.json.JSONObject
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
+import android.widget.LinearLayout
+import android.widget.TextView
 
 class ScreenScannerService : Service() {
 
-    companion object {
-        const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
-        const val EXTRA_RESULT_DATA = "EXTRA_RESULT_DATA"
-        private const val CHANNEL_ID = "chess_scanner_channel"
-        private const val NOTIF_ID = 1001
-    }
-
-    private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
-    private val httpClient = OkHttpClient()
-
     private var windowManager: WindowManager? = null
-    private var overlayView: OverlayArrowView? = null
+    private var overlayLayout: LinearLayout? = null
+    private var moveTextView: TextView? = null
+    private var arrowTextView: TextView? = null
+
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
 
-    // Default standard starting FEN; updates as best moves are queried
-    private var currentFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+    private val handler = Handler(Looper.getMainLooper())
+    private var isScanning = false
+
+    private val scanRunnable = object : Runnable {
+        override fun run() {
+            if (!isScanning) return
+            try {
+                grabLatestFrame()
+            } catch (_: Exception) {
+            }
+            handler.postDelayed(this, 1500L)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        addOverlayArrow()
+        startForegroundNotification()
+        showPersistentOverlay()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID,
-                notification,
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                } else {
-                    0
-                }
-            )
+        val resultCode = intent?.getIntExtra("RESULT_CODE", -1) ?: -1
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra("DATA", Intent::class.java)
         } else {
-            startForeground(NOTIF_ID, notification)
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra("DATA")
         }
 
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
-        val resultData: Intent? = intent?.getParcelableExtra(EXTRA_RESULT_DATA)
-
-        if (resultCode == -1 || resultData == null) {
-            stopSelf()
-            return START_NOT_STICKY
+        if (resultCode != -1 && data != null) {
+            startProjection(resultCode, data)
         }
 
-        val projectionManager =
-            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
-
-        setupVirtualDisplay()
-        startScannerLoop()
+        if (!isScanning) {
+            isScanning = true
+            handler.post(scanRunnable)
+        }
 
         return START_STICKY
     }
 
-    private fun setupVirtualDisplay() {
-        val metrics = DisplayMetrics()
-        windowManager?.defaultDisplay?.getRealMetrics(metrics)
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "ChessLiveCapture",
-            metrics.widthPixels / 2,
-            metrics.heightPixels / 2,
-            metrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            null,
-            null,
-            null
-        )
-    }
-
-    private fun addOverlayArrow() {
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            },
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.CENTER
-        }
-
-        val view = OverlayArrowView(this)
-        overlayView = view
-        windowManager?.addView(view, params)
-    }
-
-    private fun startScannerLoop() {
-        serviceScope.launch {
-            while (isActive) {
-                fetchBestMoveFromLichess(currentFen)?.let { uciMove ->
-                    overlayView?.updateMove(uciMove)
-                }
-                delay(3500L)
-            }
-        }
-    }
-
-    private suspend fun fetchBestMoveFromLichess(fen: String): String? {
-        return kotlinx.coroutines.withContext(Dispatchers.IO) {
-            try {
-                val encodedFen = java.net.URLEncoder.encode(fen, "UTF-8")
-                val url = "https://lichess.org/api/cloud-eval?fen=$encodedFen&multiPv=1"
-                val request = Request.Builder().url(url).build()
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@withContext null
-                    val body = response.body?.string() ?: return@withContext null
-                    val json = JSONObject(body)
-                    val pvs = json.optJSONArray("pvs")
-                    if (pvs != null && pvs.length() > 0) {
-                        val firstPv = pvs.getJSONObject(0)
-                        val movesStr = firstPv.optString("moves", "")
-                        return@withContext movesStr.split(" ").firstOrNull()
-                    }
-                    null
-                }
-            } catch (_: Exception) {
-                null
-            }
-        }
-    }
-
-    private fun createNotificationChannel() {
+    private fun startForegroundNotification() {
+        val channelId = "chess_scanner_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
-                CHANNEL_ID,
+                channelId,
                 "Chess Live Scanner",
                 NotificationManager.IMPORTANCE_LOW
             )
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(channel)
         }
-    }
 
-    private fun buildNotification(): Notification {
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
+        val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, channelId)
+                .setContentTitle("Chess Assistant Running")
+                .setContentText("Overlay & Screen Scanner Active")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
+                .setContentTitle("Chess Assistant Running")
+                .setContentText("Overlay & Screen Scanner Active")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .build()
         }
-        return builder
-            .setContentTitle("Chess Assistant Running")
-            .setContentText("Scanning screen & showing best move overlay")
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .build()
+
+        startForeground(101, notification)
+    }
+
+    private fun showPersistentOverlay() {
+        if (overlayLayout != null) return
+
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(36, 24, 36, 24)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E61E2229"))
+                cornerRadius = 24f
+            }
+        }
+
+        val tvMove = TextView(this).apply {
+            text = "Move: e2e4"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+        }
+
+        val tvArrow = TextView(this).apply {
+            text = "⬆"
+            setTextColor(Color.parseColor("#2ECC71"))
+            textSize = 28f
+            gravity = Gravity.CENTER
+        }
+
+        container.addView(tvMove)
+        container.addView(tvArrow)
+
+        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            layoutType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = 180
+        }
+
+        try {
+            windowManager?.addView(container, params)
+            overlayLayout = container
+            moveTextView = tvMove
+            arrowTextView = tvArrow
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startProjection(resultCode: Int, data: Intent) {
+        try {
+            val metrics = resources.displayMetrics
+            val width = metrics.widthPixels
+            val height = metrics.heightPixels
+            val density = metrics.densityDpi
+
+            val projectionManager =
+                getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection?.stop()
+            mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+
+            mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    isScanning = false
+                }
+            }, handler)
+
+            imageReader?.close()
+            imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+
+            virtualDisplay?.release()
+            virtualDisplay = mediaProjection?.createVirtualDisplay(
+                "ChessScannerDisplay",
+                width,
+                height,
+                density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader?.surface,
+                null,
+                handler
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun grabLatestFrame() {
+        val image = imageReader?.acquireLatestImage() ?: return
+        try {
+            val planes = image.planes
+            val buffer = planes[0].buffer
+            val pixelStride = planes[0].pixelStride
+            val rowStride = planes[0].rowStride
+            val rowPadding = rowStride - pixelStride * image.width
+
+            val bitmap = Bitmap.createBitmap(
+                image.width + rowPadding / pixelStride,
+                image.height,
+                Bitmap.Config.ARGB_8888
+            )
+            bitmap.copyPixelsFromBuffer(buffer)
+            bitmap.recycle()
+        } finally {
+            image.close()
+        }
     }
 
     override fun onDestroy() {
-        serviceScope.launch { }
-        overlayView?.let {
-            try {
-                windowManager?.removeView(it)
-            } catch (_: Exception) {
-            }
+        isScanning = false
+        handler.removeCallbacks(scanRunnable)
+        try {
+            virtualDisplay?.release()
+            imageReader?.close()
+            mediaProjection?.stop()
+        } catch (_: Exception) {
         }
-        virtualDisplay?.release()
-        mediaProjection?.stop()
+        try {
+            overlayLayout?.let { windowManager?.removeView(it) }
+        } catch (_: Exception) {
+        }
+        overlayLayout = null
         super.onDestroy()
     }
-
-    private class OverlayArrowView(context: Context) : View(context) {
-        private var currentMove: String = "e2e4"
-
-        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(215, 0, 220, 130)
-            strokeWidth = 14f
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-        }
-
-        private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(225, 0, 220, 130)
-            style = Paint.Style.FILL
-        }
-
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 30f
-            isFakeBoldText = true
-        }
-
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 20, 24, 30)
-            style = Paint.Style.FILL
-        }
-
-        fun updateMove(uci: String) {
-            if (uci.length >= 4) {
-                currentMove = uci
-                invalidate()
-            }
-        }
-
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            setMeasuredDimension(360, 360)
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), 32f, 32f, bgPaint)
-
-            val fromCoord = uciToPoint(currentMove.substring(0, 2), width.toFloat(), height.toFloat())
-            val toCoord = uciToPoint(currentMove.substring(2, 4), width.toFloat(), height.toFloat())
-
-            canvas.drawLine(fromCoord.first, fromCoord.second, toCoord.first, toCoord.second, linePaint)
-
-            val angle = atan2(
-                (toCoord.second - fromCoord.second).toDouble(),
-                (toCoord.first - fromCoord.first).toDouble()
-            )
-            val headLen = 28f
-            val spread = Math.PI / 6.0
-
-            val p1x = (toCoord.first - headLen * cos(angle - spread)).toFloat()
-            val p1y = (toCoord.second - headLen * sin(angle - spread)).toFloat()
-            val p2x = (toCoord.first - headLen * cos(angle + spread)).toFloat()
-            val p2y = (toCoord.second - headLen * sin(angle + spread)).toFloat()
-
-            val arrowHead = Path().apply {
-                moveTo(toCoord.first, toCoord.second)
-                lineTo(p1x, p1y)
-                lineTo(p2x, p2y)
-                close()
-            }
-            canvas.drawPath(arrowHead, headPaint)
-            canvas.drawText("Move: $currentMove", 24f, 44f, textPaint)
-        }
-
-        private fun uciToPoint(square: String, w: Float, h: Float): Pair<Float, Float> {
-            val fileIndex = (square[0].lowercaseChar() - 'a').coerceIn(0, 7)
-            val rankIndex = (square[1] - '1').coerceIn(0, 7)
-            val pad = 64f
-            val usableW = w - pad * 2
-            val usableH = h - pad * 2 - 24f
-            val x = pad + (fileIndex / 7f) * usableW
-            val y = pad + 24f + ((7 - rankIndex) / 7f) * usableH
-            return Pair(x, y)
-        }
-    }
 }
+
