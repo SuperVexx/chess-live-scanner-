@@ -35,7 +35,6 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sin
 
 class ScreenScannerService : Service() {
@@ -261,7 +260,7 @@ class ScreenScannerService : Service() {
         val sq = board.width / 8f
         var distinctSqColors = 0
         for (r in 0 until 8) {
-            val c1 = (r + 0) % 2
+            val c1 = r % 2
             val c2 = (r + 1) % 2
             val p1 = board.getPixel(((c1 + 0.5f) * sq).toInt(), ((r + 0.5f) * sq).toInt())
             val p2 = board.getPixel(((c2 + 0.5f) * sq).toInt(), ((r + 0.5f) * sq).toInt())
@@ -296,7 +295,6 @@ class ScreenScannerService : Service() {
 
                 var darkCount = 0
                 var brightCount = 0
-                var samples = 0
 
                 val offsets = arrayOf(
                     0.35f to 0.35f,
@@ -314,7 +312,6 @@ class ScreenScannerService : Service() {
                     val px = (baseX + size * ox).toInt().coerceIn(0, board.width - 1)
                     val py = (baseY + size * oy).toInt().coerceIn(0, board.height - 1)
                     val lum = luminance(board.getPixel(px, py))
-                    samples++
                     val delta = lum - cornerLum
                     if (delta < -38f) darkCount++
                     if (delta > 38f) brightCount++
@@ -331,7 +328,6 @@ class ScreenScannerService : Service() {
                                 4 -> 'k'
                                 else -> 'p'
                             }
-                            1 -> 'p'
                             else -> 'p'
                         }
                     }
@@ -345,7 +341,6 @@ class ScreenScannerService : Service() {
                                 4 -> 'K'
                                 else -> 'P'
                             }
-                            6 -> 'P'
                             else -> 'P'
                         }
                     }
@@ -377,7 +372,6 @@ class ScreenScannerService : Service() {
     private fun inferTurnFromFenPlacement(placement: String): String {
         val ranks = placement.split("/")
         if (ranks.size < 8) return "w"
-        // Simple heuristic: if white pawns on rank 2 are mostly gone while rank 4 has white pawn, black to move
         val rank4Expanded = expandFenRank(ranks[4])
         val rank6Expanded = expandFenRank(ranks[6])
         val whiteOnRank6 = rank6Expanded.count { it == 'P' }
@@ -561,4 +555,14 @@ class ScreenScannerService : Service() {
         }
 
         private fun drawSquareHighlight(
-          
+            canvas: Canvas,
+            col: Int,
+            row: Int,
+            sqW: Float,
+            sqH: Float
+        ) {
+            val left = col * sqW
+            val top = row * sqH
+            val right = left + sqW
+            val bottom = top + sqH
+            canvas.dra
