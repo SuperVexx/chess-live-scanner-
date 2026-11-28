@@ -24,8 +24,18 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 
 class ScreenScannerService : Service() {
@@ -42,8 +52,12 @@ class ScreenScannerService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
-    private val handler = Handler(Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val networkExecutor = Executors.newSingleThreadExecutor()
+
     private var isScanning = false
+    private var lastFen: String = ""
+    private var lastApiQueryTime: Long = 0L
 
     private val scanRunnable = object : Runnable {
         override fun run() {
@@ -52,7 +66,7 @@ class ScreenScannerService : Service() {
                 grabLatestFrame()
             } catch (_: Exception) {
             }
-            handler.postDelayed(this, 1200L)
+            mainHandler.postDelayed(this, 1000L)
         }
     }
 
@@ -79,7 +93,7 @@ class ScreenScannerService : Service() {
 
         if (!isScanning) {
             isScanning = true
-            handler.post(scanRunnable)
+            mainHandler.post(scanRunnable)
         }
 
         return START_STICKY
@@ -100,14 +114,14 @@ class ScreenScannerService : Service() {
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
                 .setContentTitle("Chess Assistant Running")
-                .setContentText("Live Board Overlay Active")
+                .setContentText("Live Board Scanner Active")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("Chess Assistant Running")
-                .setContentText("Live Board Overlay Active")
+                .setContentText("Live Board Scanner Active")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build()
         }
@@ -121,12 +135,10 @@ class ScreenScannerService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = resources.displayMetrics
         val boardSize = metrics.widthPixels
-
-        // Chess.com portrait board sits roughly around 29% down the screen height
         val boardTopY = (metrics.heightPixels * 0.29f).toInt()
 
         val view = BoardOverlayView(this).apply {
-            setMove("e2e4")
+            visibility = View.GONE
         }
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -173,8 +185,9 @@ class ScreenScannerService : Service() {
             mediaProjection?.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     isScanning = false
+                    mainHandler.post { boardOverlayView?.visibility = View.GONE }
                 }
-            }, handler)
+            }, mainHandler)
 
             imageReader?.close()
             imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
@@ -188,7 +201,7 @@ class ScreenScannerService : Service() {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader?.surface,
                 null,
-                handler
+                mainHandler
             )
         } catch (_: Exception) {
         }
@@ -210,41 +223,252 @@ class ScreenScannerService : Service() {
             )
             fullBitmap.copyPixelsFromBuffer(buffer)
 
-            val boardSize = image.width.coerceAtMost(image.height - (image.height * 0.29f).toInt())
             val top = (image.height * 0.29f).toInt().coerceAtLeast(0)
-            if (boardSize > 0 && top + boardSize <= fullBitmap.height) {
-                val boardCrop = Bitmap.createBitmap(fullBitmap, 0, top, boardSize, boardSize)
-                val suggestedMove = analyzeBoardBitmap(boardCrop)
-                boardCrop.recycle()
-                handler.post {
-                    boardOverlayView?.setMove(suggestedMove)
-                }
+            val boardSize = image.width.coerceAtMost(image.height - top)
+
+            if (boardSize <= 0 || top + boardSize > fullBitmap.height) {
+                fullBitmap.recycle()
+                mainHandler.post { boardOverlayView?.visibility = View.GONE }
+                return
             }
+
+            val boardCrop = Bitmap.createBitmap(fullBitmap, 0, top, boardSize, boardSize)
             fullBitmap.recycle()
+
+            if (!isChessBoardVisible(boardCrop)) {
+                boardCrop.recycle()
+                mainHandler.post { boardOverlayView?.visibility = View.GONE }
+                return
+            }
+
+            val fen = extractApproximateFen(boardCrop)
+            boardCrop.recycle()
+
+            val now = System.currentTimeMillis()
+            if (fen != lastFen && now - lastApiQueryTime > 1100L) {
+                lastFen = fen
+                lastApiQueryTime = now
+                requestBestMoveForFen(fen)
+            } else {
+                mainHandler.post { boardOverlayView?.visibility = View.VISIBLE }
+            }
         } finally {
             image.close()
         }
     }
 
-    private fun analyzeBoardBitmap(boardBitmap: Bitmap): String {
-        // Basic sample check on e2 vs e4 center pixels as a live frame hook
-        val sq = boardBitmap.width / 8f
-        val e2x = ((4 + 0.5f) * sq).toInt().coerceIn(0, boardBitmap.width - 1)
-        val e2y = ((6 + 0.5f) * sq).toInt().coerceIn(0, boardBitmap.height - 1)
-        val e4x = ((4 + 0.5f) * sq).toInt().coerceIn(0, boardBitmap.width - 1)
-        val e4y = ((4 + 0.5f) * sq).toInt().coerceIn(0, boardBitmap.height - 1)
+    private fun isChessBoardVisible(board: Bitmap): Boolean {
+        val sq = board.width / 8f
+        var distinctSqColors = 0
+        for (r in 0 until 8) {
+            val c1 = (r + 0) % 2
+            val c2 = (r + 1) % 2
+            val p1 = board.getPixel(((c1 + 0.5f) * sq).toInt(), ((r + 0.5f) * sq).toInt())
+            val p2 = board.getPixel(((c2 + 0.5f) * sq).toInt(), ((r + 0.5f) * sq).toInt())
+            val diff = abs(Color.red(p1) - Color.red(p2)) +
+                abs(Color.green(p1) - Color.green(p2)) +
+                abs(Color.blue(p1) - Color.blue(p2))
+            if (diff > 25) {
+                distinctSqColors++
+            }
+        }
+        return distinctSqColors >= 5
+    }
 
-        val pE2 = boardBitmap.getPixel(e2x, e2y)
-        val pE4 = boardBitmap.getPixel(e4x, e4y)
-        val lumE2 = (Color.red(pE2) + Color.green(pE2) + Color.blue(pE2)) / 3
-        val lumE4 = (Color.red(pE4) + Color.green(pE4) + Color.blue(pE4)) / 3
+    private fun extractApproximateFen(board: Bitmap): String {
+        val sq = board.width / 8f
+        val rows = ArrayList<String>(8)
 
-        return if (lumE2 < 170 && lumE4 > 150) "e2e4" else "g1f3"
+        for (r in 0 until 8) {
+            var emptyCount = 0
+            val sb = StringBuilder()
+
+            for (c in 0 until 8) {
+                val baseX = (c * sq).toInt()
+                val baseY = (r * sq).toInt()
+                val size = max(4, sq.toInt())
+
+                val cornerColor = board.getPixel(
+                    (baseX + size * 0.14f).toInt().coerceIn(0, board.width - 1),
+                    (baseY + size * 0.14f).toInt().coerceIn(0, board.height - 1)
+                )
+                val cornerLum = luminance(cornerColor)
+
+                var darkCount = 0
+                var brightCount = 0
+                var samples = 0
+
+                val offsets = arrayOf(
+                    0.35f to 0.35f,
+                    0.50f to 0.35f,
+                    0.65f to 0.35f,
+                    0.35f to 0.50f,
+                    0.50f to 0.50f,
+                    0.65f to 0.50f,
+                    0.40f to 0.65f,
+                    0.50f to 0.65f,
+                    0.60f to 0.65f
+                )
+
+                for ((ox, oy) in offsets) {
+                    val px = (baseX + size * ox).toInt().coerceIn(0, board.width - 1)
+                    val py = (baseY + size * oy).toInt().coerceIn(0, board.height - 1)
+                    val lum = luminance(board.getPixel(px, py))
+                    samples++
+                    val delta = lum - cornerLum
+                    if (delta < -38f) darkCount++
+                    if (delta > 38f) brightCount++
+                }
+
+                val pieceChar: Char? = when {
+                    darkCount >= 3 && darkCount >= brightCount -> {
+                        when (r) {
+                            0 -> when (c) {
+                                0, 7 -> 'r'
+                                1, 6 -> 'n'
+                                2, 5 -> 'b'
+                                3 -> 'q'
+                                4 -> 'k'
+                                else -> 'p'
+                            }
+                            1 -> 'p'
+                            else -> 'p'
+                        }
+                    }
+                    brightCount >= 3 && brightCount > darkCount -> {
+                        when (r) {
+                            7 -> when (c) {
+                                0, 7 -> 'R'
+                                1, 6 -> 'N'
+                                2, 5 -> 'B'
+                                3 -> 'Q'
+                                4 -> 'K'
+                                else -> 'P'
+                            }
+                            6 -> 'P'
+                            else -> 'P'
+                        }
+                    }
+                    else -> null
+                }
+
+                if (pieceChar == null) {
+                    emptyCount++
+                } else {
+                    if (emptyCount > 0) {
+                        sb.append(emptyCount)
+                        emptyCount = 0
+                    }
+                    sb.append(pieceChar)
+                }
+            }
+
+            if (emptyCount > 0) {
+                sb.append(emptyCount)
+            }
+            rows.add(sb.toString())
+        }
+
+        val placement = rows.joinToString("/")
+        val turn = inferTurnFromFenPlacement(placement)
+        return "$placement $turn KQkq - 0 1"
+    }
+
+    private fun inferTurnFromFenPlacement(placement: String): String {
+        val ranks = placement.split("/")
+        if (ranks.size < 8) return "w"
+        // Simple heuristic: if white pawns on rank 2 are mostly gone while rank 4 has white pawn, black to move
+        val rank4Expanded = expandFenRank(ranks[4])
+        val rank6Expanded = expandFenRank(ranks[6])
+        val whiteOnRank6 = rank6Expanded.count { it == 'P' }
+        val whiteOnRank4 = rank4Expanded.count { it == 'P' }
+        return if (whiteOnRank6 <= 6 && whiteOnRank4 >= 1) "b" else "w"
+    }
+
+    private fun expandFenRank(rankStr: String): String {
+        val out = StringBuilder()
+        for (ch in rankStr) {
+            if (ch.isDigit()) {
+                repeat(ch.digitToInt()) { out.append('.') }
+            } else {
+                out.append(ch)
+            }
+        }
+        return out.toString()
+    }
+
+    private fun luminance(color: Int): Float {
+        return 0.299f * Color.red(color) +
+            0.587f * Color.green(color) +
+            0.114f * Color.blue(color)
+    }
+
+    private fun requestBestMoveForFen(fen: String) {
+        networkExecutor.execute {
+            val moveFromApi = fetchLichessBestMove(fen)
+            val resolvedMove = moveFromApi ?: fallbackMoveFromFen(fen)
+            mainHandler.post {
+                if (isScanning && boardOverlayView != null) {
+                    boardOverlayView?.setMove(resolvedMove)
+                    boardOverlayView?.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun fetchLichessBestMove(fen: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encodedFen = URLEncoder.encode(fen, "UTF-8")
+            val url = URL("https://lichess.org/api/cloud-eval?fen=$encodedFen&multiPv=1")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2500
+                readTimeout = 2500
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+
+            val reader = BufferedReader(InputStreamReader(conn.inputStream))
+            val response = reader.readText()
+            reader.close()
+
+            val json = JSONObject(response)
+            val pvs = json.optJSONArray("pvs") ?: return null
+            if (pvs.length() == 0) return null
+            val movesStr = pvs.getJSONObject(0).optString("moves", "").trim()
+            val firstMove = movesStr.split(" ").firstOrNull()
+            if (firstMove != null && firstMove.length >= 4) firstMove else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun fallbackMoveFromFen(fen: String): String {
+        val parts = fen.split(" ")
+        val ranks = parts.firstOrNull()?.split("/") ?: return "e2e4"
+        if (ranks.size != 8) return "e2e4"
+        val isBlackTurn = parts.getOrNull(1) == "b"
+
+        val boardGrid = Array(8) { r -> expandFenRank(ranks[r]).toCharArray() }
+        if (!isBlackTurn) {
+            if (boardGrid[6][4] == 'P' && boardGrid[4][4] == '.') return "e2e4"
+            if (boardGrid[6][3] == 'P' && boardGrid[4][3] == '.') return "d2d4"
+            if (boardGrid[7][6] == 'N' && boardGrid[5][5] == '.') return "g1f3"
+        } else {
+            if (boardGrid[1][4] == 'p' && boardGrid[3][4] == '.') return "e7e5"
+            if (boardGrid[1][2] == 'p' && boardGrid[3][2] == '.') return "c7c5"
+            if (boardGrid[0][6] == 'n' && boardGrid[2][5] == '.') return "g8f6"
+        }
+        return if (isBlackTurn) "e7e5" else "e2e4"
     }
 
     override fun onDestroy() {
         isScanning = false
-        handler.removeCallbacks(scanRunnable)
+        mainHandler.removeCallbacks(scanRunnable)
+        networkExecutor.shutdownNow()
         try {
             virtualDisplay?.release()
             imageReader?.close()
@@ -260,23 +484,23 @@ class ScreenScannerService : Service() {
     }
 
     private class BoardOverlayView(context: Context) : View(context) {
-        private var moveUci: String = "e2e4"
+        private var moveUci: String = ""
 
         private val squarePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#662ECC71")
+            color = Color.parseColor("#552ECC71")
             style = Paint.Style.FILL
         }
 
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#FF2ECC71")
             style = Paint.Style.STROKE
-            strokeWidth = 6f
+            strokeWidth = 5f
         }
 
         private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E62ECC71")
             style = Paint.Style.STROKE
-            strokeWidth = 18f
+            strokeWidth = 16f
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
@@ -337,19 +561,4 @@ class ScreenScannerService : Service() {
         }
 
         private fun drawSquareHighlight(
-            canvas: Canvas,
-            col: Int,
-            row: Int,
-            sqW: Float,
-            sqH: Float
-        ) {
-            val left = col * sqW
-            val top = row * sqH
-            val right = left + sqW
-            val bottom = top + sqH
-            canvas.drawRect(left, top, right, bottom, squarePaint)
-            canvas.drawRect(left + 3f, top + 3f, right - 3f, bottom - 3f, borderPaint)
-        }
-    }
-}
-
+          
