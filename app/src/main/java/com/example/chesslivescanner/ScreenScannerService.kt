@@ -1,3 +1,5 @@
+package com.example.chesslivescanner
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -23,6 +25,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 class ScreenScannerService : Service() {
+
+    companion object {
+        const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
+        const val EXTRA_RESULT_DATA = "EXTRA_RESULT_DATA"
+    }
 
     private var windowManager: WindowManager? = null
     private var overlayLayout: LinearLayout? = null
@@ -56,12 +63,12 @@ class ScreenScannerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val resultCode = intent?.getIntExtra("RESULT_CODE", -1) ?: -1
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
         val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent?.getParcelableExtra("DATA", Intent::class.java)
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         } else {
             @Suppress("DEPRECATION")
-            intent?.getParcelableExtra("DATA")
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
 
         if (resultCode != -1 && data != null) {
