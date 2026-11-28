@@ -46,7 +46,6 @@ class ScreenScannerService : Service() {
 
     private var windowManager: WindowManager? = null
     private var boardOverlayView: BoardOverlayView? = null
-
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -89,12 +88,10 @@ class ScreenScannerService : Service() {
         if (resultCode != -1 && data != null) {
             startProjection(resultCode, data)
         }
-
         if (!isScanning) {
             isScanning = true
             mainHandler.post(scanRunnable)
         }
-
         return START_STICKY
     }
 
@@ -106,8 +103,7 @@ class ScreenScannerService : Service() {
                 "Chess Live Scanner",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
 
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -130,16 +126,12 @@ class ScreenScannerService : Service() {
 
     private fun showBoardOverlay() {
         if (boardOverlayView != null) return
-
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = resources.displayMetrics
         val boardSize = metrics.widthPixels
         val boardTopY = (metrics.heightPixels * 0.29f).toInt()
 
-        val view = BoardOverlayView(this).apply {
-            visibility = View.GONE
-        }
-
+        val view = BoardOverlayView(this).apply { visibility = View.GONE }
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -180,7 +172,6 @@ class ScreenScannerService : Service() {
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection?.stop()
             mediaProjection = projectionManager.getMediaProjection(resultCode, data)
-
             mediaProjection?.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     isScanning = false
@@ -258,149 +249,104 @@ class ScreenScannerService : Service() {
 
     private fun isChessBoardVisible(board: Bitmap): Boolean {
         val sq = board.width / 8f
-        var distinctSqColors = 0
+        var count = 0
         for (r in 0 until 8) {
-            val c1 = r % 2
-            val c2 = (r + 1) % 2
-            val p1 = board.getPixel(((c1 + 0.5f) * sq).toInt(), ((r + 0.5f) * sq).toInt())
-            val p2 = board.getPixel(((c2 + 0.5f) * sq).toInt(), ((r + 0.5f) * sq).toInt())
+            val p1 = board.getPixel(((r % 2 + 0.5f) * sq).toInt(), ((r + 0.5f) * sq).toInt())
+            val p2 = board.getPixel((((r + 1) % 2 + 0.5f) * sq).toInt(), ((r + 0.5f) * sq).toInt())
             val diff = abs(Color.red(p1) - Color.red(p2)) +
                 abs(Color.green(p1) - Color.green(p2)) +
                 abs(Color.blue(p1) - Color.blue(p2))
-            if (diff > 25) {
-                distinctSqColors++
-            }
+            if (diff > 25) count++
         }
-        return distinctSqColors >= 5
+        return count >= 5
     }
 
     private fun extractApproximateFen(board: Bitmap): String {
         val sq = board.width / 8f
         val rows = ArrayList<String>(8)
+        val offsets = arrayOf(
+            0.35f to 0.35f, 0.50f to 0.35f, 0.65f to 0.35f,
+            0.35f to 0.50f, 0.50f to 0.50f, 0.65f to 0.50f,
+            0.40f to 0.65f, 0.50f to 0.65f, 0.60f to 0.65f
+        )
 
         for (r in 0 until 8) {
             var emptyCount = 0
             val sb = StringBuilder()
-
             for (c in 0 until 8) {
                 val baseX = (c * sq).toInt()
                 val baseY = (r * sq).toInt()
                 val size = max(4, sq.toInt())
 
-                val cornerColor = board.getPixel(
-                    (baseX + size * 0.14f).toInt().coerceIn(0, board.width - 1),
-                    (baseY + size * 0.14f).toInt().coerceIn(0, board.height - 1)
+                val cornerLum = luminance(
+                    board.getPixel(
+                        (baseX + size * 0.14f).toInt().coerceIn(0, board.width - 1),
+                        (baseY + size * 0.14f).toInt().coerceIn(0, board.height - 1)
+                    )
                 )
-                val cornerLum = luminance(cornerColor)
 
                 var darkCount = 0
                 var brightCount = 0
-
-                val offsets = arrayOf(
-                    0.35f to 0.35f,
-                    0.50f to 0.35f,
-                    0.65f to 0.35f,
-                    0.35f to 0.50f,
-                    0.50f to 0.50f,
-                    0.65f to 0.50f,
-                    0.40f to 0.65f,
-                    0.50f to 0.65f,
-                    0.60f to 0.65f
-                )
-
                 for ((ox, oy) in offsets) {
-                    val px = (baseX + size * ox).toInt().coerceIn(0, board.width - 1)
-                    val py = (baseY + size * oy).toInt().coerceIn(0, board.height - 1)
-                    val lum = luminance(board.getPixel(px, py))
+                    val lum = luminance(
+                        board.getPixel(
+                            (baseX + size * ox).toInt().coerceIn(0, board.width - 1),
+                            (baseY + size * oy).toInt().coerceIn(0, board.height - 1)
+                        )
+                    )
                     val delta = lum - cornerLum
                     if (delta < -38f) darkCount++
                     if (delta > 38f) brightCount++
                 }
 
-                val pieceChar: Char? = when {
+                val piece: Char? = when {
                     darkCount >= 3 && darkCount >= brightCount -> {
-                        when (r) {
-                            0 -> when (c) {
-                                0, 7 -> 'r'
-                                1, 6 -> 'n'
-                                2, 5 -> 'b'
-                                3 -> 'q'
-                                4 -> 'k'
-                                else -> 'p'
-                            }
-                            else -> 'p'
-                        }
+                        if (r == 0) when (c) {
+                            0, 7 -> 'r'; 1, 6 -> 'n'; 2, 5 -> 'b'; 3 -> 'q'; 4 -> 'k'; else -> 'p'
+                        } else 'p'
                     }
                     brightCount >= 3 && brightCount > darkCount -> {
-                        when (r) {
-                            7 -> when (c) {
-                                0, 7 -> 'R'
-                                1, 6 -> 'N'
-                                2, 5 -> 'B'
-                                3 -> 'Q'
-                                4 -> 'K'
-                                else -> 'P'
-                            }
-                            else -> 'P'
-                        }
+                        if (r == 7) when (c) {
+                            0, 7 -> 'R'; 1, 6 -> 'N'; 2, 5 -> 'B'; 3 -> 'Q'; 4 -> 'K'; else -> 'P'
+                        } else 'P'
                     }
                     else -> null
                 }
 
-                if (pieceChar == null) {
+                if (piece == null) {
                     emptyCount++
                 } else {
                     if (emptyCount > 0) {
                         sb.append(emptyCount)
                         emptyCount = 0
                     }
-                    sb.append(pieceChar)
+                    sb.append(piece)
                 }
             }
-
-            if (emptyCount > 0) {
-                sb.append(emptyCount)
-            }
+            if (emptyCount > 0) sb.append(emptyCount)
             rows.add(sb.toString())
         }
 
         val placement = rows.joinToString("/")
-        val turn = inferTurnFromFenPlacement(placement)
+        val turn = if (expandFenRank(rows[6]).count { it == 'P' } <= 6 &&
+            expandFenRank(rows[4]).count { it == 'P' } >= 1) "b" else "w"
         return "$placement $turn KQkq - 0 1"
-    }
-
-    private fun inferTurnFromFenPlacement(placement: String): String {
-        val ranks = placement.split("/")
-        if (ranks.size < 8) return "w"
-        val rank4Expanded = expandFenRank(ranks[4])
-        val rank6Expanded = expandFenRank(ranks[6])
-        val whiteOnRank6 = rank6Expanded.count { it == 'P' }
-        val whiteOnRank4 = rank4Expanded.count { it == 'P' }
-        return if (whiteOnRank6 <= 6 && whiteOnRank4 >= 1) "b" else "w"
     }
 
     private fun expandFenRank(rankStr: String): String {
         val out = StringBuilder()
         for (ch in rankStr) {
-            if (ch.isDigit()) {
-                repeat(ch.digitToInt()) { out.append('.') }
-            } else {
-                out.append(ch)
-            }
+            if (ch.isDigit()) repeat(ch.digitToInt()) { out.append('.') } else out.append(ch)
         }
         return out.toString()
     }
 
-    private fun luminance(color: Int): Float {
-        return 0.299f * Color.red(color) +
-            0.587f * Color.green(color) +
-            0.114f * Color.blue(color)
-    }
+    private fun luminance(color: Int): Float =
+        0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)
 
     private fun requestBestMoveForFen(fen: String) {
         networkExecutor.execute {
-            val moveFromApi = fetchLichessBestMove(fen)
-            val resolvedMove = moveFromApi ?: fallbackMoveFromFen(fen)
+            val resolvedMove = fetchLichessBestMove(fen) ?: fallbackMoveFromFen(fen)
             mainHandler.post {
                 if (isScanning && boardOverlayView != null) {
                     boardOverlayView?.setMove(resolvedMove)
@@ -422,16 +368,10 @@ class ScreenScannerService : Service() {
                 setRequestProperty("Accept", "application/json")
             }
             if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
-
-            val reader = BufferedReader(InputStreamReader(conn.inputStream))
-            val response = reader.readText()
-            reader.close()
-
-            val json = JSONObject(response)
-            val pvs = json.optJSONArray("pvs") ?: return null
+            val response = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+            val pvs = JSONObject(response).optJSONArray("pvs") ?: return null
             if (pvs.length() == 0) return null
-            val movesStr = pvs.getJSONObject(0).optString("moves", "").trim()
-            val firstMove = movesStr.split(" ").firstOrNull()
+            val firstMove = pvs.getJSONObject(0).optString("moves", "").trim().split(" ").firstOrNull()
             if (firstMove != null && firstMove.length >= 4) firstMove else null
         } catch (_: Exception) {
             null
@@ -444,19 +384,18 @@ class ScreenScannerService : Service() {
         val parts = fen.split(" ")
         val ranks = parts.firstOrNull()?.split("/") ?: return "e2e4"
         if (ranks.size != 8) return "e2e4"
-        val isBlackTurn = parts.getOrNull(1) == "b"
-
-        val boardGrid = Array(8) { r -> expandFenRank(ranks[r]).toCharArray() }
-        if (!isBlackTurn) {
-            if (boardGrid[6][4] == 'P' && boardGrid[4][4] == '.') return "e2e4"
-            if (boardGrid[6][3] == 'P' && boardGrid[4][3] == '.') return "d2d4"
-            if (boardGrid[7][6] == 'N' && boardGrid[5][5] == '.') return "g1f3"
+        val isBlack = parts.getOrNull(1) == "b"
+        val grid = Array(8) { r -> expandFenRank(ranks[r]).toCharArray() }
+        if (!isBlack) {
+            if (grid[6][4] == 'P' && grid[4][4] == '.') return "e2e4"
+            if (grid[6][3] == 'P' && grid[4][3] == '.') return "d2d4"
+            if (grid[7][6] == 'N' && grid[5][5] == '.') return "g1f3"
         } else {
-            if (boardGrid[1][4] == 'p' && boardGrid[3][4] == '.') return "e7e5"
-            if (boardGrid[1][2] == 'p' && boardGrid[3][2] == '.') return "c7c5"
-            if (boardGrid[0][6] == 'n' && boardGrid[2][5] == '.') return "g8f6"
+            if (grid[1][4] == 'p' && grid[3][4] == '.') return "e7e5"
+            if (grid[1][2] == 'p' && grid[3][2] == '.') return "c7c5"
+            if (grid[0][6] == 'n' && grid[2][5] == '.') return "g8f6"
         }
-        return if (isBlackTurn) "e7e5" else "e2e4"
+        return if (isBlack) "e7e5" else "e2e4"
     }
 
     override fun onDestroy() {
@@ -522,7 +461,6 @@ class ScreenScannerService : Service() {
 
             val sqW = width / 8f
             val sqH = height / 8f
-
             val fromRow = 7 - fromRank
             val toRow = 7 - toRank
 
@@ -565,4 +503,9 @@ class ScreenScannerService : Service() {
             val top = row * sqH
             val right = left + sqW
             val bottom = top + sqH
-            canvas.dra
+            canvas.drawRect(left, top, right, bottom, squarePaint)
+            canvas.drawRect(left + 3f, top + 3f, right - 3f, bottom - 3f, borderPaint)
+        }
+    }
+}
+
