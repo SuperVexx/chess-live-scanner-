@@ -18,17 +18,10 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
-          cache: 'gradle'
-
-      - name: Setup Gradle Wrapper
-        uses: gradle/actions/wrapper-validation@v3
 
       - name: Build Debug APK
         run: |
-          if [ ! -f "./gradlew" ]; then
-            gradle wrapper --gradle-version 8.7 --distribution-type bin
-          fi
-          chmod +x ./gradlew
+          gradle wrapper --gradle-version 8.7
           ./gradlew assembleDebug --stacktrace
 
       - name: Upload APK Artifact
@@ -36,4 +29,4 @@ jobs:
         with:
           name: app-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
-          
+
